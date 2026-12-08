@@ -75,6 +75,7 @@ type ListRecordsOutput = {
 const WRITE_BATCH = 50;
 const FLUSH_DELAY_MS = 400;
 const RETRY_DELAY_MS = 10_000;
+const UNSYNCED_KEY_PREFIX = 'crm_unsynced';
 
 export class ContactSpace {
   readonly did: string;
@@ -82,12 +83,46 @@ export class ContactSpace {
   /** rkeys known to exist remotely, so batched writes pick create vs update. */
   private known = new Set<string>();
   private pending = new Map<string, StoredContact>();
+  /** Contact ids written locally but not yet confirmed by the space. Mirrored
+   *  to localStorage so a reload doesn't overwrite them with stale remote data. */
+  private unsynced: Set<string>;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private flushing: Promise<void> = Promise.resolve();
+  private batchSize = WRITE_BATCH;
+  private mismatchRetried = false;
+  private closed = false;
 
   constructor(private session: OAuthSession) {
     this.did = session.did;
     this.space = spaceRefFor(session.did);
+    this.unsynced = new Set(readJson<string[]>(this.unsyncedKey) ?? []);
+  }
+
+  private get unsyncedKey(): string {
+    return `${UNSYNCED_KEY_PREFIX}:${this.did}`;
+  }
+
+  private saveUnsynced(): void {
+    try {
+      if (this.unsynced.size) {
+        localStorage.setItem(this.unsyncedKey, JSON.stringify([...this.unsynced]));
+      } else {
+        localStorage.removeItem(this.unsyncedKey);
+      }
+    } catch {
+      // localStorage unavailable
+    }
+  }
+
+  unsyncedIds(): Set<string> {
+    return new Set(this.unsynced);
+  }
+
+  /** Stop retrying. Anything still unsynced is picked up on the next attach. */
+  close(): void {
+    this.closed = true;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
   }
 
   private async xrpc<T>(
@@ -154,7 +189,17 @@ export class ContactSpace {
   }
 
   async listContacts(): Promise<StoredContact[]> {
+    const known = new Set<string>();
     const out: StoredContact[] = [];
+    for await (const r of this.listRecords(false)) {
+      known.add(r.rkey);
+      if (r.value) out.push(fromRecord(r.rkey, r.value));
+    }
+    this.known = known;
+    return out;
+  }
+
+  private async *listRecords(excludeValues: boolean) {
     let cursor: string | undefined;
     do {
       const params: Record<string, string> = {
@@ -163,6 +208,7 @@ export class ContactSpace {
         collection: CONTACT_COLLECTION,
         limit: '100'
       };
+      if (excludeValues) params.excludeValues = 'true';
       if (cursor) params.cursor = cursor;
       let data: ListRecordsOutput;
       try {
@@ -173,29 +219,28 @@ export class ContactSpace {
         if (err instanceof XrpcError && err.error === 'RepoNotFound') break;
         throw err;
       }
-      for (const r of data.records ?? []) {
-        if (!r.value) continue;
-        this.known.add(r.rkey);
-        out.push(fromRecord(r.rkey, r.value));
-      }
+      yield* data.records ?? [];
       cursor = data.records?.length ? data.cursor : undefined;
     } while (cursor);
-    return out;
   }
 
   private async refreshKnown(): Promise<void> {
-    this.known.clear();
-    await this.listContacts();
+    const known = new Set<string>();
+    for await (const r of this.listRecords(true)) known.add(r.rkey);
+    this.known = known;
   }
 
   /** Queue a contact for upload. Writes are debounced and batched. */
   queuePut(contact: Contact): void {
+    if (this.closed) return;
     this.pending.set(contact.id, toStored(contact));
+    this.unsynced.add(contact.id);
+    this.saveUnsynced();
     this.schedule(FLUSH_DELAY_MS);
   }
 
   private schedule(delay: number): void {
-    if (this.timer) return;
+    if (this.timer || this.closed) return;
     this.timer = setTimeout(() => {
       this.timer = null;
       void this.flush();
@@ -211,7 +256,7 @@ export class ContactSpace {
 
   private async flushNow(): Promise<void> {
     while (this.pending.size > 0) {
-      const batch = [...this.pending.entries()].slice(0, WRITE_BATCH);
+      const batch = [...this.pending.entries()].slice(0, this.batchSize);
       for (const [id] of batch) this.pending.delete(id);
       const writes = batch.map(([id, value]) => ({
         $type: this.known.has(id)
@@ -225,21 +270,34 @@ export class ContactSpace {
         await this.xrpc('com.atproto.space.applyWrites', {
           body: { space: this.space, repo: this.did, writes }
         });
-        for (const [id] of batch) this.known.add(id);
+        for (const [id] of batch) {
+          this.known.add(id);
+          if (!this.pending.has(id)) this.unsynced.delete(id);
+        }
+        this.saveUnsynced();
+        this.mismatchRetried = false;
       } catch (err) {
+        // Re-queue without clobbering anything newer that arrived meanwhile.
+        for (const [id, value] of batch) if (!this.pending.has(id)) this.pending.set(id, value);
+
+        // Request too large (long threads): retry in smaller batches.
+        if (err instanceof XrpcError && err.status === 413 && batch.length > 1) {
+          this.batchSize = Math.max(1, Math.floor(batch.length / 2));
+          continue;
+        }
         // A create/update mismatch means our view of what exists is stale.
-        // Refresh it from the space and retry right away.
+        // Refresh it and retry once right away; after that, back off.
         const mismatch =
           err instanceof XrpcError &&
           (err.error === 'RecordAlreadyExists' || err.error === 'RecordNotFound');
+        const quickRetry = mismatch && !this.mismatchRetried;
         if (mismatch) {
+          this.mismatchRetried = true;
           await this.refreshKnown().catch(() => undefined);
         } else {
           console.warn('Saving contacts to your space failed; will retry', err);
         }
-        // Re-queue without clobbering anything newer that arrived meanwhile.
-        for (const [id, value] of batch) if (!this.pending.has(id)) this.pending.set(id, value);
-        this.schedule(mismatch ? FLUSH_DELAY_MS : RETRY_DELAY_MS);
+        this.schedule(quickRetry ? FLUSH_DELAY_MS : RETRY_DELAY_MS);
         return;
       }
     }
@@ -258,6 +316,15 @@ function hasSpaceScope(scope: string, did: string): boolean {
     check({ spaceDid: did as `did:${string}:${string}`, spaceType: SPACE_TYPE, skey: SPACE_KEY }) ||
     check({ authority: 'self', spaceType: SPACE_TYPE, skey: SPACE_KEY })
   );
+}
+
+function readJson<T>(key: string): T | null {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : null;
+  } catch {
+    return null;
+  }
 }
 
 function toStored(contact: Contact): StoredContact {

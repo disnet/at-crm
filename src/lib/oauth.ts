@@ -1,4 +1,11 @@
-import { BrowserOAuthClient, type OAuthSession } from '@atproto/oauth-client-browser';
+import {
+  AuthMethodUnsatisfiableError,
+  BrowserOAuthClient,
+  TokenInvalidError,
+  TokenRefreshError,
+  TokenRevokedError,
+  type OAuthSession
+} from '@atproto/oauth-client-browser';
 import { OAUTH_SCOPE } from './space';
 
 let clientPromise: Promise<BrowserOAuthClient> | null = null;
@@ -67,4 +74,21 @@ export async function restoreSession(did: string): Promise<OAuthSession> {
     const fresh = await getOAuthClient({ forceFresh: true });
     return fresh.restore(did);
   }
+}
+
+/** True when a restore failed because the session is really gone (expired,
+ *  revoked or never stored), as opposed to a transient network error. */
+export function isSessionGoneError(err: unknown): boolean {
+  if (
+    err instanceof TokenRefreshError ||
+    err instanceof TokenRevokedError ||
+    err instanceof TokenInvalidError ||
+    err instanceof AuthMethodUnsatisfiableError
+  ) {
+    return true;
+  }
+  const name = (err as { name?: string } | null)?.name ?? '';
+  const msg = (err as { message?: string } | null)?.message ?? '';
+  // No stored session for this DID at all.
+  return name === 'SessionNotFoundError' || /session.*(not found|deleted)|no session/i.test(msg);
 }

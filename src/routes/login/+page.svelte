@@ -28,7 +28,8 @@
 
   let query = $state('');
   let submitting = $state(false);
-  let returning = $state(hasCallbackParams());
+  const fromCallback = hasCallbackParams();
+  let returning = $state(fromCallback);
   let resolving = $state(true);
   let error = $state<string | null>(null);
   let inputEl = $state<HTMLInputElement | null>(null);
@@ -73,7 +74,9 @@
     } catch (err) {
       if (!(err instanceof SpacesUnsupportedError)) throw err;
       console.warn('Spaces unsupported for this account', err);
-      error = SPACES_UNSUPPORTED;
+      // A restored (not freshly granted) session missing our scope just
+      // predates spaces; a fresh sign-in fixes it.
+      error = err.reason === 'scope' && !fromCallback ? SPACES_REAUTH : SPACES_UNSUPPORTED;
       try {
         const client = await getOAuthClient();
         await client.revoke(session.sub);

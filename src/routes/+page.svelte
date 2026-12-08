@@ -11,10 +11,10 @@
   import { goto } from '$app/navigation';
   import { liveQuery, type Subscription } from 'dexie';
   import LoaderIcon from '@lucide/svelte/icons/loader-circle';
-  import { attachSpace, db, detachSpace, syncAtmosphereMutuals } from '$lib/db';
+  import { attachSpace, db, detachSpace, flushSpace, syncAtmosphereMutuals } from '$lib/db';
   import type { Contact } from '$lib/data';
   import { getUser, clearUser, type AuthUser } from '$lib/auth';
-  import { getOAuthClient, restoreSession } from '$lib/oauth';
+  import { getOAuthClient, isSessionGoneError, restoreSession } from '$lib/oauth';
   import { ContactSpace, SpacesUnsupportedError } from '$lib/space';
 
   type Screen = 'thread' | 'profile';
@@ -64,10 +64,19 @@
       }
     };
     window.addEventListener('keydown', onKey);
+    // Push queued writes before the page goes away. Whatever doesn't make it
+    // is remembered as unsynced and re-sent on the next load.
+    const onHide = () => {
+      if (document.visibilityState === 'hidden') flushSpace();
+    };
+    document.addEventListener('visibilitychange', onHide);
+    window.addEventListener('pagehide', flushSpace);
     return () => {
+      document.removeEventListener('visibilitychange', onHide);
+      window.removeEventListener('pagehide', flushSpace);
       syncAbort.abort();
       sub?.unsubscribe();
-      detachSpace();
+      void detachSpace();
       window.removeEventListener('keydown', onKey);
     };
   });
@@ -84,7 +93,14 @@
     try {
       session = await restoreSession(u.did);
     } catch (err) {
-      console.warn('Could not restore session', err);
+      if (!isSessionGoneError(err)) {
+        // Offline or a server blip: keep the user signed in and offer a retry.
+        console.warn('Could not restore session', err);
+        spaceError = "Couldn't reach your PDS. Check your connection and try again.";
+        spaceStatus = 'error';
+        return false;
+      }
+      console.warn('Session expired or revoked', err);
       clearUser();
       await goto('/login');
       return false;
@@ -99,6 +115,13 @@
       if (err instanceof SpacesUnsupportedError) {
         // A token without our space scope most likely predates spaces: ask for
         // a fresh sign-in. The login page reports it if the PDS still refuses.
+        // Drop the old session too, or the login page would restore it and
+        // report the stale scope as "unsupported".
+        try {
+          await (await getOAuthClient()).revoke(u.did);
+        } catch {
+          // best effort
+        }
         clearUser();
         await goto(err.reason === 'scope' ? '/login?reauth=1' : '/login?unsupported=1');
         return false;
@@ -172,7 +195,7 @@
     if (signingOut) return;
     signingOut = true;
     syncAbort.abort();
-    detachSpace();
+    await detachSpace();
     const u = user;
     try {
       if (u) {

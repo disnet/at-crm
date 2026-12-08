@@ -59,9 +59,31 @@ async function pushContact(id: string): Promise<void> {
 }
 
 /**
+ * Whether unowned local data (from before `crm_dbOwner` existed) belongs to
+ * `did`. Only when the mutual-sync throttle key shows `did`, and no one else,
+ * has used this browser.
+ */
+function legacyCacheBelongsTo(did: string): boolean {
+  try {
+    let ours = false;
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key?.startsWith(`${ATMO_SYNC_KEY_PREFIX}:`)) continue;
+      if (key === atmoSyncKey(did)) ours = true;
+      else return false;
+    }
+    return ours;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Makes `remote` the backing store and loads its contacts into the local
- * cache. If the space is empty but this browser holds contacts from before
- * spaces (owned by the same account, or unowned), they're uploaded once.
+ * cache. When the cache belongs to this account, local contacts the space
+ * doesn't have yet (pre-spaces data, or an interrupted upload) and local edits
+ * that never made it up are kept and queued for upload instead of being
+ * overwritten.
  */
 export async function attachSpace(remote: ContactSpace): Promise<void> {
   space = remote;
@@ -71,35 +93,51 @@ export async function attachSpace(remote: ContactSpace): Promise<void> {
   } catch {
     // localStorage unavailable
   }
+  const ownsCache = owner ? owner === remote.did : legacyCacheBelongsTo(remote.did);
 
   const [stored, local] = await Promise.all([remote.listContacts(), db.contacts.toArray()]);
+  const unsynced = remote.unsyncedIds();
+  const storedIds = new Set(stored.map((c) => c.id));
+  const toUpload = ownsCache ? local.filter((c) => !storedIds.has(c.id) || unsynced.has(c.id)) : [];
+  const uploadIds = new Set(toUpload.map((c) => c.id));
 
-  if (stored.length === 0 && local.length > 0 && (!owner || owner === remote.did)) {
-    for (const c of local) remote.queuePut(c);
-    await remote.flush();
-  } else {
-    // Keep each device's cached Sifa data; it isn't stored in the space.
-    const localById = new Map(local.map((c) => [c.id, c]));
-    const rows: Contact[] = stored.map((c) => ({ ...c, sifa: localById.get(c.id)?.sifa ?? null }));
-    await db.transaction('rw', db.contacts, async () => {
-      await db.contacts.clear();
-      await db.contacts.bulkPut(rows);
-    });
-    const missingSifa = rows.filter((c) => !c.sifa).map((c) => c.did);
-    void mapWithLimit(missingSifa, SIFA_BACKFILL_CONCURRENCY, (did) =>
-      refreshSifa(did).catch(() => undefined)
-    );
-  }
-
+  // Keep each device's cached Sifa data; it isn't stored in the space.
+  const localById = new Map(local.map((c) => [c.id, c]));
+  const rows: Contact[] = [
+    ...stored
+      .filter((c) => !uploadIds.has(c.id))
+      .map((c) => ({ ...c, sifa: localById.get(c.id)?.sifa ?? null })),
+    ...toUpload
+  ];
+  await db.transaction('rw', db.contacts, async () => {
+    await db.contacts.clear();
+    await db.contacts.bulkPut(rows);
+  });
   try {
     localStorage.setItem(DB_OWNER_KEY, remote.did);
   } catch {
     // localStorage unavailable
   }
+  for (const c of toUpload) remote.queuePut(c);
+
+  const missingSifa = rows.filter((c) => !c.sifa).map((c) => c.did);
+  void mapWithLimit(missingSifa, SIFA_BACKFILL_CONCURRENCY, (did) =>
+    refreshSifa(did).catch(() => undefined)
+  );
 }
 
-export function detachSpace(): void {
+/** Stops writing to the space, after pushing whatever is still queued. */
+export async function detachSpace(): Promise<void> {
+  const s = space;
   space = null;
+  if (!s) return;
+  await s.flush().catch(() => undefined);
+  s.close();
+}
+
+/** Best-effort push of queued writes, e.g. when the page is being hidden. */
+export function flushSpace(): void {
+  void space?.flush();
 }
 
 const ATMO_SYNC_KEY_PREFIX = 'crm_atmoSyncedAt';
