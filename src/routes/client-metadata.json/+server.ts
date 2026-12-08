@@ -1,6 +1,7 @@
 import { json } from '@sveltejs/kit';
 import { env as publicEnv } from '$env/dynamic/public';
 import type { RequestHandler } from './$types';
+import { OAUTH_SCOPE } from '$lib/space';
 
 export const GET: RequestHandler = ({ url }) => {
   // Precedence:
@@ -23,7 +24,7 @@ export const GET: RequestHandler = ({ url }) => {
     client_name: 'Personal CRM',
     client_uri: origin,
     redirect_uris: [`${origin}/login`],
-    scope: 'atproto',
+    scope: OAUTH_SCOPE,
     grant_types: ['authorization_code', 'refresh_token'],
     response_types: ['code'],
     token_endpoint_auth_method: 'none',

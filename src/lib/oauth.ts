@@ -1,4 +1,12 @@
-import { BrowserOAuthClient } from '@atproto/oauth-client-browser';
+import {
+  AuthMethodUnsatisfiableError,
+  BrowserOAuthClient,
+  TokenInvalidError,
+  TokenRefreshError,
+  TokenRevokedError,
+  type OAuthSession
+} from '@atproto/oauth-client-browser';
+import { OAUTH_SCOPE } from './space';
 
 let clientPromise: Promise<BrowserOAuthClient> | null = null;
 
@@ -29,14 +37,13 @@ export function getOAuthClient(options: OAuthClientOptions = {}): Promise<Browse
 
   if (!clientPromise) {
     const { origin, hostname, port, protocol } = window.location;
-    const isLoopback =
-      hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
+    const isLoopback = hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
 
     let clientId: string;
     if (isLoopback) {
       const redirect = `http://127.0.0.1${port ? `:${port}` : ''}/login`;
       const params = new URLSearchParams({
-        scope: 'atproto',
+        scope: OAUTH_SCOPE,
         redirect_uri: redirect
       });
       clientId = `http://localhost?${params.toString()}`;
@@ -55,4 +62,33 @@ export function getOAuthClient(options: OAuthClientOptions = {}): Promise<Browse
     });
   }
   return clientPromise;
+}
+
+/** Restores the stored OAuth session for `did`, or throws if it's gone. */
+export async function restoreSession(did: string): Promise<OAuthSession> {
+  const client = await getOAuthClient();
+  try {
+    return await client.restore(did);
+  } catch (err) {
+    if (!isRecoverableOAuthClientError(err)) throw err;
+    const fresh = await getOAuthClient({ forceFresh: true });
+    return fresh.restore(did);
+  }
+}
+
+/** True when a restore failed because the session is really gone (expired,
+ *  revoked or never stored), as opposed to a transient network error. */
+export function isSessionGoneError(err: unknown): boolean {
+  if (
+    err instanceof TokenRefreshError ||
+    err instanceof TokenRevokedError ||
+    err instanceof TokenInvalidError ||
+    err instanceof AuthMethodUnsatisfiableError
+  ) {
+    return true;
+  }
+  const name = (err as { name?: string } | null)?.name ?? '';
+  const msg = (err as { message?: string } | null)?.message ?? '';
+  // No stored session for this DID at all.
+  return name === 'SessionNotFoundError' || /session.*(not found|deleted)|no session/i.test(msg);
 }

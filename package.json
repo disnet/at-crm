@@ -32,7 +32,8 @@
     "vite": "^8.0.7"
   },
   "dependencies": {
-    "@atproto/oauth-client-browser": "^0.3.41",
+    "@atproto/oauth-client-browser": "^0.5.22",
+    "@atproto/oauth-scopes": "^0.6.0",
     "dexie": "^4.4.2"
   }
 }

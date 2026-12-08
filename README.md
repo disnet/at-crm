@@ -54,6 +54,6 @@ The GitHub Environment URL is populated from the Cloudflare deployment returned 
 
 - Svelte 5 (runes mode, enforced globally)
 - SvelteKit + Vite
-- Dexie (IndexedDB) for local persistence
+- atproto spaces for storage: contacts live as records in a private personal space on the user's PDS (`src/lib/space.ts`, lexicons in `lexicons/`). Dexie (IndexedDB) is the local cache the UI reads from.
 - Hand-rolled CSS with OKLCH tokens — no Tailwind, no UI kit
 - `Young Serif` + `Hanken Grotesk` typography, `@lucide/svelte` icons
