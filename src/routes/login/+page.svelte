@@ -12,6 +12,13 @@
   import { getProfile, searchActorsTypeahead, type ActorTypeahead } from '$lib/atproto';
   import { setUser } from '$lib/auth';
   import { getOAuthClient, isRecoverableOAuthClientError } from '$lib/oauth';
+  import { ContactSpace, OAUTH_SCOPE, SpacesUnsupportedError } from '$lib/space';
+  import type { OAuthSession } from '@atproto/oauth-client-browser';
+
+  const SPACES_UNSUPPORTED =
+    "Your PDS doesn't support atproto spaces yet, and that's where this app keeps your people. Ask your host about spaces, or sign in with an account on a PDS that has them.";
+  const SPACES_REAUTH =
+    'Your people now live in a private atproto space on your PDS. Sign in once more to let this app in.';
 
   function hasCallbackParams(): boolean {
     if (typeof window === 'undefined') return false;
@@ -32,12 +39,18 @@
   let cleanQuery = $derived(query.trim().replace(/^@/, ''));
 
   onMount(async () => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.has('unsupported')) error = SPACES_UNSUPPORTED;
+    else if (params.has('reauth')) error = SPACES_REAUTH;
+
     try {
       const result = await initOAuth();
       if (result?.session) {
-        await persistSession(result.session.sub);
-        await goto('/');
-        return;
+        if (await checkSpaces(result.session)) {
+          await persistSession(result.session.sub);
+          await goto('/');
+          return;
+        }
       }
     } catch (err) {
       console.error('OAuth init failed', err);
@@ -48,6 +61,28 @@
     }
     inputEl?.focus();
   });
+
+  /**
+   * Make sure the user's PDS can hold our space before letting them in. On
+   * failure, show why and drop the session so the next attempt starts clean.
+   */
+  async function checkSpaces(session: OAuthSession): Promise<boolean> {
+    try {
+      await new ContactSpace(session).ensureSpace();
+      return true;
+    } catch (err) {
+      if (!(err instanceof SpacesUnsupportedError)) throw err;
+      console.warn('Spaces unsupported for this account', err);
+      error = SPACES_UNSUPPORTED;
+      try {
+        const client = await getOAuthClient();
+        await client.revoke(session.sub);
+      } catch {
+        // best effort
+      }
+      return false;
+    }
+  }
 
   async function persistSession(did: string) {
     const profile = await getProfile(did).catch(() => null);
@@ -71,11 +106,11 @@
     try {
       const client = await getOAuthClient();
       try {
-        await client.signInRedirect(handle);
+        await client.signInRedirect(handle, { scope: OAUTH_SCOPE });
       } catch (err) {
         if (!isRecoverableOAuthClientError(err)) throw err;
         const freshClient = await getOAuthClient({ forceFresh: true });
-        await freshClient.signInRedirect(handle);
+        await freshClient.signInRedirect(handle, { scope: OAUTH_SCOPE });
       }
       // signInRedirect navigates away; this line is unreachable on success.
     } catch (err) {
@@ -157,6 +192,8 @@
 
   function oauthError(err: unknown): string {
     const msg = (err as { message?: string })?.message ?? '';
+    // Auth servers that predate spaces may reject the `space:` scope outright.
+    if (/invalid_scope|scope/i.test(msg)) return SPACES_UNSUPPORTED;
     if (/handle|resolve|did/i.test(msg)) return "Couldn't find that handle. Try again?";
     if (/network|fetch|abort/i.test(msg)) return "The network blinked. Try again?";
     return msg || 'Something went sideways. Try again?';
@@ -275,11 +312,11 @@
       <dl class="status">
         <div class="status-row">
           <dt><SproutIcon size={12} strokeWidth={2.2} /> Works</dt>
-          <dd>atproto OAuth · browsing people · threads</dd>
+          <dd>atproto OAuth · browsing people · threads · syncing via atproto spaces</dd>
         </div>
         <div class="status-row">
           <dt><HammerIcon size={12} strokeWidth={2.2} /> Building</dt>
-          <dd>reminders · sync across devices</dd>
+          <dd>reminders · real message sources</dd>
         </div>
         <div class="status-row">
           <dt><CoffeeIcon size={12} strokeWidth={2.2} /> Brewing</dt>

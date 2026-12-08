@@ -9,6 +9,7 @@ import {
 } from './data';
 import { fetchSifaProfile, getProfile, type ActorTypeahead } from './atproto';
 import { findAtmosphereMutuals, mapWithLimit } from './atmo';
+import type { ContactSpace } from './space';
 
 class CrmDB extends Dexie {
   contacts!: Table<Contact, string>;
@@ -37,6 +38,69 @@ class CrmDB extends Dexie {
 }
 
 export const db = new CrmDB();
+
+/*
+ * Remote storage. Contacts live in the user's atproto personal space; Dexie is
+ * the local cache the UI's liveQuery reads from. Every write below lands in
+ * Dexie first and is then queued for upload via `pushContact`.
+ */
+
+let space: ContactSpace | null = null;
+
+// Which DID the local cache belongs to. Guards the one-time upload of
+// pre-spaces local data so it can't leak into a different account's space.
+const DB_OWNER_KEY = 'crm_dbOwner';
+const SIFA_BACKFILL_CONCURRENCY = 4;
+
+async function pushContact(id: string): Promise<void> {
+  if (!space) return;
+  const row = await db.contacts.get(id);
+  if (row) space.queuePut(row);
+}
+
+/**
+ * Makes `remote` the backing store and loads its contacts into the local
+ * cache. If the space is empty but this browser holds contacts from before
+ * spaces (owned by the same account, or unowned), they're uploaded once.
+ */
+export async function attachSpace(remote: ContactSpace): Promise<void> {
+  space = remote;
+  let owner: string | null = null;
+  try {
+    owner = localStorage.getItem(DB_OWNER_KEY);
+  } catch {
+    // localStorage unavailable
+  }
+
+  const [stored, local] = await Promise.all([remote.listContacts(), db.contacts.toArray()]);
+
+  if (stored.length === 0 && local.length > 0 && (!owner || owner === remote.did)) {
+    for (const c of local) remote.queuePut(c);
+    await remote.flush();
+  } else {
+    // Keep each device's cached Sifa data; it isn't stored in the space.
+    const localById = new Map(local.map((c) => [c.id, c]));
+    const rows: Contact[] = stored.map((c) => ({ ...c, sifa: localById.get(c.id)?.sifa ?? null }));
+    await db.transaction('rw', db.contacts, async () => {
+      await db.contacts.clear();
+      await db.contacts.bulkPut(rows);
+    });
+    const missingSifa = rows.filter((c) => !c.sifa).map((c) => c.did);
+    void mapWithLimit(missingSifa, SIFA_BACKFILL_CONCURRENCY, (did) =>
+      refreshSifa(did).catch(() => undefined)
+    );
+  }
+
+  try {
+    localStorage.setItem(DB_OWNER_KEY, remote.did);
+  } catch {
+    // localStorage unavailable
+  }
+}
+
+export function detachSpace(): void {
+  space = null;
+}
 
 const ATMO_SYNC_KEY_PREFIX = 'crm_atmoSyncedAt';
 const ATMO_SYNC_INTERVAL_MS = 12 * 60 * 60 * 1000; // 12h
@@ -81,8 +145,7 @@ export async function addContactFromDid(did: string, opts: AddContactOpts = {}):
   ]);
 
   const handle = profile?.handle ?? opts.handleHint ?? did;
-  const name =
-    profile?.displayName?.trim() || opts.displayNameHint?.trim() || handle;
+  const name = profile?.displayName?.trim() || opts.displayNameHint?.trim() || handle;
 
   const primaryPosition =
     sifa?.positions.find((p) => p.isPrimary && !p.endedAt) ??
@@ -129,6 +192,7 @@ export async function addContactFromDid(did: string, opts: AddContactOpts = {}):
   };
 
   await db.contacts.put(contact);
+  await pushContact(contact.id);
   return contact;
 }
 
@@ -216,6 +280,7 @@ async function seedMutualContact(
   };
 
   await db.contacts.put(contact);
+  await pushContact(contact.id);
   return true;
 }
 
@@ -255,6 +320,7 @@ export async function syncAtmosphereMutuals(
       const merged = mergeAtmoSources(existing.mutualSources, sources);
       if (!sameAtmoSources(existing.mutualSources ?? [], merged)) {
         await db.contacts.update(did, { mutualSources: merged });
+        await pushContact(did);
         annotated++;
       }
     } else {
@@ -324,6 +390,7 @@ async function appendToThread(
     lastMsg: lastMsgPreview,
     lastActive: 'Just now'
   });
+  await pushContact(contactId);
 }
 
 export async function addNote(
@@ -390,6 +457,8 @@ export async function sendMockMessage(
   }, 1400);
 }
 
+/** Refreshes the cached Sifa profile. Local-only: Sifa data is public and
+ *  re-fetched per device, so it isn't written to the space. */
 export async function refreshSifa(did: string, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) return;
   const existing = await db.contacts.get(did);

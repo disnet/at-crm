@@ -1,0 +1,107 @@
+{
+  "lexicon": 1,
+  "id": "com.disnetdev.crm.contact",
+  "defs": {
+    "main": {
+      "type": "record",
+      "description": "One person in the owner's CRM. Lives in a com.disnetdev.crm.contacts space; the record key is the person's DID.",
+      "key": "any",
+      "record": {
+        "type": "object",
+        "required": ["id", "did", "handle", "name", "order"],
+        "nullable": ["reminder"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Same as the record key."
+          },
+          "did": {
+            "type": "string",
+            "format": "did"
+          },
+          "handle": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "order": {
+            "type": "integer",
+            "description": "Sidebar sort position."
+          },
+          "initials": {
+            "type": "string"
+          },
+          "avatarColor": {
+            "type": "string"
+          },
+          "avatarUrl": {
+            "type": "string",
+            "format": "uri"
+          },
+          "bio": {
+            "type": "string"
+          },
+          "tagline": {
+            "type": "string"
+          },
+          "location": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string",
+            "format": "uri"
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "knownValues": ["bluesky", "email", "telegram", "signal", "notes"]
+            }
+          },
+          "lastMsg": {
+            "type": "string"
+          },
+          "lastActive": {
+            "type": "string"
+          },
+          "unread": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "reminder": {
+            "type": "ref",
+            "ref": "#reminder"
+          },
+          "threads": {
+            "type": "unknown",
+            "description": "Map of source key to an array of messages ({id, dir, text, ts, date?, subject?}) and notes ({id, type, text, ts, isPinned?})."
+          },
+          "mutualSources": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "knownValues": ["bluesky", "sifa", "tangled"]
+            }
+          },
+          "discoveredVia": {
+            "type": "string",
+            "knownValues": ["manual", "mutual"]
+          }
+        }
+      }
+    },
+    "reminder": {
+      "type": "object",
+      "required": ["text", "due"],
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "due": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

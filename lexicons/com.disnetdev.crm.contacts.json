@@ -1,0 +1,13 @@
+{
+  "lexicon": 1,
+  "id": "com.disnetdev.crm.contacts",
+  "defs": {
+    "main": {
+      "type": "space",
+      "key": "literal:self",
+      "title": "Personal CRM",
+      "description": "A person's private address book: the people they keep in touch with, plus their notes and conversation history. Stored in a personal space, so only the owner and apps they authorize can read it.",
+      "collections": ["com.disnetdev.crm.contact"]
+    }
+  }
+}
